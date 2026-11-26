@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 type Config struct {
@@ -46,19 +51,19 @@ func loadconfig(tgt_name string) error {
 		return fmt.Errorf("couldn't read buildtool.json due to: %w", err)
 	}
 
-	var config Config
+	var configstruct Config
 
-	if err := json.Unmarshal(data, &config); err != nil {
+	if err := json.Unmarshal(data, &configstruct); err != nil {
 		return fmt.Errorf("couldn't unpack json: %w", err)
 	}
 
 	byOutput := make(map[string]Target)
 
-	for _, target := range config.Targets {
+	for _, target := range configstruct.Targets {
 		byOutput[target.Output] = target
 	}
 
-	index := slices.IndexFunc(config.Targets, func(target Target) bool {
+	index := slices.IndexFunc(configstruct.Targets, func(target Target) bool {
 		return target.Name == tgt_name
 	})
 
@@ -66,7 +71,7 @@ func loadconfig(tgt_name string) error {
 		return fmt.Errorf("target %q not found", tgt_name)
 	}
 
-	target := config.Targets[index]
+	target := configstruct.Targets[index]
 	states := make(map[string]int)
 	var order []Target
 	var visited []Target
@@ -91,10 +96,6 @@ func loadconfig(tgt_name string) error {
 		return err
 	}
 
-	if err := cleanBuildTemps("build"); err != nil {
-		return err
-	}
-
 	fpdata, err := os.ReadFile("build/.fingerprints.json")
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("trouble opening build/.fingerprints.json: %w", err)
@@ -107,8 +108,22 @@ func loadconfig(tgt_name string) error {
 		}
 	}
 
-	for _, target := range order {
+	//aws set up
+	bucket := os.Getenv("S3_BUCKET")
 
+	var client *s3.Client
+	ctx := context.Background()
+	if bucket != "" {
+		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-2"))
+		if err != nil {
+			log.Printf("load AWS config: %v", err)
+		} else {
+			client = s3.NewFromConfig(cfg)
+		}
+	}
+
+	for _, target := range order {
+		useS3 := client != nil
 		if len(target.Command) == 0 {
 			return fmt.Errorf("target %q has no command", target.Name)
 		}
@@ -132,16 +147,32 @@ func loadconfig(tgt_name string) error {
 			}
 		}
 
-		if err := runTarget(target); err != nil {
-			return err
+		restored := false
+		var newchecksum string
+		//aws cache look up
+		if useS3 {
+			newchecksum, restored, err = restoreFromS3(ctx, client, bucket, fingerprint, target.Output)
+			if err != nil {
+				log.Print(err)
+			}
+			if restored {
+				fmt.Printf("skipping %s: matching file found in s3\n", target.Output)
+			}
 		}
-		if os.Getenv("BUILDTOOL_TEST_INTERRUPT") == "before-build-record-save" {
-			os.Exit(86)
+		if !restored {
+			if err := runTarget(target); err != nil {
+				return err
+			}
+
+			if os.Getenv("BUILDTOOL_TEST_INTERRUPT") == "before-build-record-save" {
+				os.Exit(86)
+			}
+			newchecksum, err = fileChecksum(target.Output)
+			if err != nil {
+				return fmt.Errorf("%q: %w", target.Name, err)
+			}
 		}
-		newchecksum, err := fileChecksum(target.Output)
-		if err != nil {
-			return fmt.Errorf("%q: %w", target.Name, err)
-		}
+
 		fpmap[target.Output] = BuildRecord{InputFingerprint: fingerprint,
 			OutputChecksum: newchecksum}
 		value, err := json.Marshal(fpmap)
@@ -150,6 +181,13 @@ func loadconfig(tgt_name string) error {
 		}
 		if err := saveFingerprints(value); err != nil {
 			return err
+		}
+
+		//aws upload
+		if useS3 && !restored {
+			if err := uploadToS3(ctx, client, bucket, fingerprint, target.Output, newchecksum); err != nil {
+				log.Print(err)
+			}
 		}
 	}
 	return nil
