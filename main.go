@@ -36,8 +36,10 @@ type fingerprintInput struct {
 }
 
 type fingerprintData struct {
-	Inputs  []fingerprintInput `json:"inputs"`
-	Command []string           `json:"command"`
+	Inputs           []fingerprintInput `json:"inputs"`
+	Command          []string           `json:"command"`
+	CompilerChecksum string             `json:"compiler_checksum,omitempty"`
+	TargetPlatform   string             `json:"target_platform,omitempty"`
 }
 
 type BuildRecord struct {
@@ -110,11 +112,15 @@ func loadconfig(tgt_name string) error {
 
 	//aws set up
 	bucket := os.Getenv("S3_BUCKET")
+	region := os.Getenv("AWS_REGION")
+	if region == "" {
+		region = "us-east-2"
+	}
 
 	var client *s3.Client
 	ctx := context.Background()
 	if bucket != "" {
-		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-2"))
+		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 		if err != nil {
 			log.Printf("load AWS config: %v", err)
 		} else {
@@ -256,6 +262,26 @@ func targetFingerprint(target Target) (string, error) {
 			return "", fmt.Errorf("couldn't read %q: %w", input, err)
 		}
 		payload.Inputs = append(payload.Inputs, fingerprintInput{Path: input, Contents: data})
+	}
+
+	if len(target.Command) > 0 && target.Command[0] == "gcc" {
+		gccPath, err := exec.LookPath("gcc")
+		if err != nil {
+			return "", fmt.Errorf("find GCC: %w", err)
+		}
+
+		compilerChecksum, err := fileChecksum(gccPath)
+		if err != nil {
+			return "", fmt.Errorf("hash GCC: %w", err)
+		}
+
+		output, err := exec.Command(gccPath, "-dumpmachine").Output()
+		if err != nil {
+			return "", fmt.Errorf("get GCC target platform: %w", err)
+		}
+		targetPlatform := strings.TrimSpace(string(output))
+		payload.CompilerChecksum, payload.TargetPlatform = compilerChecksum, targetPlatform
+
 	}
 
 	encoded, err := json.Marshal(payload)
