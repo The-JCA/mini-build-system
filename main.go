@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -52,7 +53,13 @@ type TargetResult struct {
 	Record  BuildRecord
 }
 
-func loadconfig(tgt_name string) error {
+type completedTarget struct {
+	target Target
+	result TargetResult
+	err    error
+}
+
+func loadconfig(tgt_name string, jobs int) error {
 	data, err := os.ReadFile("buildtool.json")
 	if err != nil {
 		return fmt.Errorf("couldn't read buildtool.json due to: %w", err)
@@ -453,11 +460,25 @@ func buildDependencies(order []Target, byOutput map[string]Target) (map[string]i
 }
 
 func main() {
-	if len(os.Args) != 3 || os.Args[1] != "build" {
+	if (len(os.Args) != 3 && len(os.Args) != 5) || os.Args[1] != "build" {
 		fmt.Fprintln(os.Stderr, "wrong usage\nuse 'go run . build <target_name>'")
 		os.Exit(1)
 	}
-	if err := loadconfig(os.Args[2]); err != nil {
+
+	jobs := 1
+	targetName := os.Args[2]
+
+	if len(os.Args) == 5 {
+		var err error
+		jobs, err = strconv.Atoi(os.Args[3])
+		if os.Args[2] != "-j" || err != nil || jobs < 1 {
+			fmt.Fprintln(os.Stderr, "usage: go run . build [-j <jobs>] <target_name>")
+			os.Exit(1)
+		}
+		targetName = os.Args[4]
+	}
+
+	if err := loadconfig(targetName, jobs); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
