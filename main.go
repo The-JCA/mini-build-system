@@ -133,28 +133,56 @@ func loadconfig(tgt_name string) error {
 		}
 	}
 
+	remaining, dependents := buildDependencies(order, byOutput)
+	for key, value := range remaining {
+		fmt.Printf("%s: %d\n", key, value)
+	}
+	for key, value := range dependents {
+		print(key, " -> ")
+		for _, target := range value {
+			print(target.Name)
+		}
+		print("\n")
+	}
+
+	var ready []Target
 	for _, target := range order {
+		if remaining[target.Output] == 0 {
+			ready = append(ready, target)
+		}
+	}
+
+	for len(ready) > 0 {
+		target := ready[0]
+		ready = ready[1:]
+
 		targetresult, err := buildTarget(ctx, client, bucket, target, fpmap[target.Output])
 		if err != nil {
 			return err
 		}
 
-		if targetresult.Outcome == "skipped" {
-			continue
-		}
-		fpmap[target.Output] = targetresult.Record
-		value, err := json.Marshal(fpmap)
-		if err != nil {
-			return fmt.Errorf("couldn't convert to Json: %w", err)
-		}
-		if err := saveFingerprints(value); err != nil {
-			return err
+		if targetresult.Outcome != "skipped" {
+			fpmap[target.Output] = targetresult.Record
+			value, err := json.Marshal(fpmap)
+			if err != nil {
+				return fmt.Errorf("couldn't convert to Json: %w", err)
+			}
+			if err := saveFingerprints(value); err != nil {
+				return err
+			}
+
+			//aws upload
+			if client != nil && targetresult.Outcome == "built" {
+				if err := uploadToS3(ctx, client, bucket, targetresult.Record.InputFingerprint, target.Output, targetresult.Record.OutputChecksum); err != nil {
+					log.Print(err)
+				}
+			}
 		}
 
-		//aws upload
-		if client != nil && targetresult.Outcome == "built" {
-			if err := uploadToS3(ctx, client, bucket, targetresult.Record.InputFingerprint, target.Output, targetresult.Record.OutputChecksum); err != nil {
-				log.Print(err)
+		for _, dependent := range dependents[target.Output] {
+			remaining[dependent.Output]--
+			if remaining[dependent.Output] == 0 {
+				ready = append(ready, dependent)
 			}
 		}
 	}
@@ -402,6 +430,26 @@ func buildTarget(
 		OutputChecksum: newchecksum}
 
 	return targetresult, nil
+}
+
+func buildDependencies(order []Target, byOutput map[string]Target) (map[string]int, map[string][]Target) {
+	remaining := make(map[string]int)
+	dependents := make(map[string][]Target)
+
+	for _, target := range order {
+		remaining[target.Output] = 0
+		seen := make(map[string]bool)
+
+		for _, input := range target.Inputs {
+			if producer, ok := byOutput[input]; ok && !seen[producer.Output] {
+				seen[producer.Output] = true
+				remaining[target.Output]++
+				dependents[producer.Output] = append(dependents[producer.Output], target)
+			}
+		}
+	}
+
+	return remaining, dependents
 }
 
 func main() {
