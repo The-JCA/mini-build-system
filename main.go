@@ -141,16 +141,6 @@ func loadconfig(tgt_name string, jobs int) error {
 	}
 
 	remaining, dependents := buildDependencies(order, byOutput)
-	for key, value := range remaining {
-		fmt.Printf("%s: %d\n", key, value)
-	}
-	for key, value := range dependents {
-		print(key, " -> ")
-		for _, target := range value {
-			print(target.Name)
-		}
-		print("\n")
-	}
 
 	var ready []Target
 	for _, target := range order {
