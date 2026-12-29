@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -47,7 +48,18 @@ type BuildRecord struct {
 	OutputChecksum   string `json:"output_checksum"`
 }
 
-func loadconfig(tgt_name string) error {
+type TargetResult struct {
+	Outcome string // skipped, restored, or built
+	Record  BuildRecord
+}
+
+type completedTarget struct {
+	target Target
+	result TargetResult
+	err    error
+}
+
+func loadconfig(tgt_name string, jobs int) error {
 	data, err := os.ReadFile("buildtool.json")
 	if err != nil {
 		return fmt.Errorf("couldn't read buildtool.json due to: %w", err)
@@ -128,71 +140,79 @@ func loadconfig(tgt_name string) error {
 		}
 	}
 
+	remaining, dependents := buildDependencies(order, byOutput)
+	for key, value := range remaining {
+		fmt.Printf("%s: %d\n", key, value)
+	}
+	for key, value := range dependents {
+		print(key, " -> ")
+		for _, target := range value {
+			print(target.Name)
+		}
+		print("\n")
+	}
+
+	var ready []Target
 	for _, target := range order {
-		useS3 := client != nil
-		if len(target.Command) == 0 {
-			return fmt.Errorf("target %q has no command", target.Name)
+		if remaining[target.Output] == 0 {
+			ready = append(ready, target)
+		}
+	}
+
+	completed := make(chan completedTarget)
+	running := 0
+
+	// If the scheduler returns early, wait for workers before releasing the lock.
+	defer func() {
+		for running > 0 {
+			<-completed
+			running--
+		}
+	}()
+
+	for len(ready) > 0 || running > 0 {
+		for len(ready) > 0 && running < jobs {
+			target := ready[0]
+			ready = ready[1:]
+			record := fpmap[target.Output]
+
+			running++
+			go func(target Target, record BuildRecord) {
+				result, err := buildTarget(ctx, client, bucket, target, record)
+				completed <- completedTarget{target: target, result: result, err: err}
+			}(target, record)
 		}
 
-		fingerprint, err := targetFingerprint(target)
-		if err != nil {
-			return fmt.Errorf("couldn't fingerprint target %q: %w", target.Name, err)
+		finished := <-completed
+		running--
+		if finished.err != nil {
+			return finished.err
 		}
 
-		fmt.Printf("%s fingerprint: %s\n", target.Name, fingerprint)
+		target, targetresult := finished.target, finished.result
 
-		record, ok := fpmap[target.Output]
-		if ok && record.InputFingerprint == fingerprint {
-			checksum, err := fileChecksum(target.Output)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("check output %q: %w", target.Output, err)
-			}
-			if err == nil && checksum == record.OutputChecksum {
-				fmt.Printf("skipping %s: up to date\n", target.Name)
-				continue
-			}
-		}
-
-		restored := false
-		var newchecksum string
-		//aws cache look up
-		if useS3 {
-			newchecksum, restored, err = restoreFromS3(ctx, client, bucket, fingerprint, target.Output)
+		if targetresult.Outcome != "skipped" {
+			fpmap[target.Output] = targetresult.Record
+			value, err := json.Marshal(fpmap)
 			if err != nil {
-				log.Print(err)
+				return fmt.Errorf("couldn't convert to Json: %w", err)
 			}
-			if restored {
-				fmt.Printf("skipping %s: matching file found in s3\n", target.Output)
-			}
-		}
-		if !restored {
-			if err := runTarget(target); err != nil {
+			if err := saveFingerprints(value); err != nil {
 				return err
 			}
 
-			if os.Getenv("BUILDTOOL_TEST_INTERRUPT") == "before-build-record-save" {
-				os.Exit(86)
-			}
-			newchecksum, err = fileChecksum(target.Output)
-			if err != nil {
-				return fmt.Errorf("%q: %w", target.Name, err)
+			//aws upload
+			if client != nil && targetresult.Outcome == "built" {
+				if err := uploadToS3(ctx, client, bucket, targetresult.Record.InputFingerprint, target.Output, targetresult.Record.OutputChecksum); err != nil {
+					log.Print(err)
+				}
 			}
 		}
 
-		fpmap[target.Output] = BuildRecord{InputFingerprint: fingerprint,
-			OutputChecksum: newchecksum}
-		value, err := json.Marshal(fpmap)
-		if err != nil {
-			return fmt.Errorf("couldn't convert to Json: %w", err)
-		}
-		if err := saveFingerprints(value); err != nil {
-			return err
-		}
-
-		//aws upload
-		if useS3 && !restored {
-			if err := uploadToS3(ctx, client, bucket, fingerprint, target.Output, newchecksum); err != nil {
-				log.Print(err)
+		for _, dependent := range dependents[target.Output] {
+			remaining[dependent.Output]--
+			if remaining[dependent.Output] == 0 {
+				ready = append(ready, dependent)
 			}
 		}
 	}
@@ -371,12 +391,117 @@ func cleanBuildTemps(path string) error {
 	return nil
 }
 
+func buildTarget(
+	ctx context.Context,
+	client *s3.Client,
+	bucket string,
+	target Target,
+	record BuildRecord,
+) (TargetResult, error) {
+	targetresult := TargetResult{}
+	useS3 := client != nil
+	if len(target.Command) == 0 {
+		return targetresult, fmt.Errorf("target %q has no command", target.Name)
+	}
+
+	fingerprint, err := targetFingerprint(target)
+	if err != nil {
+		return targetresult, fmt.Errorf("couldn't fingerprint target %q: %w", target.Name, err)
+	}
+
+	fmt.Printf("%s fingerprint: %s\n", target.Name, fingerprint)
+
+	if record.InputFingerprint == fingerprint {
+		checksum, err := fileChecksum(target.Output)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return targetresult, fmt.Errorf("check output %q: %w", target.Output, err)
+		}
+		if err == nil && checksum == record.OutputChecksum {
+			fmt.Printf("skipping %s: up to date\n", target.Name)
+			targetresult.Outcome = "skipped"
+			targetresult.Record = record
+			return targetresult, nil
+		}
+	}
+
+	restored := false
+	var newchecksum string
+	//aws cache look up
+	if useS3 {
+		newchecksum, restored, err = restoreFromS3(ctx, client, bucket, fingerprint, target.Output)
+		if err != nil {
+			log.Print(err)
+		}
+		if restored {
+			fmt.Printf("skipping %s: matching file found in s3\n", target.Output)
+			return TargetResult{
+				Outcome: "restored",
+				Record: BuildRecord{
+					InputFingerprint: fingerprint,
+					OutputChecksum:   newchecksum,
+				}}, nil
+		}
+	}
+
+	if err := runTarget(target); err != nil {
+		return targetresult, err
+	}
+
+	if os.Getenv("BUILDTOOL_TEST_INTERRUPT") == "before-build-record-save" {
+		os.Exit(86)
+	}
+	newchecksum, err = fileChecksum(target.Output)
+	if err != nil {
+		return targetresult, fmt.Errorf("%q: %w", target.Name, err)
+	}
+
+	targetresult.Outcome = "built"
+	targetresult.Record = BuildRecord{InputFingerprint: fingerprint,
+		OutputChecksum: newchecksum}
+
+	return targetresult, nil
+}
+
+func buildDependencies(order []Target, byOutput map[string]Target) (map[string]int, map[string][]Target) {
+	remaining := make(map[string]int)
+	dependents := make(map[string][]Target)
+
+	for _, target := range order {
+		remaining[target.Output] = 0
+		seen := make(map[string]bool)
+
+		for _, input := range target.Inputs {
+			if producer, ok := byOutput[input]; ok && !seen[producer.Output] {
+				seen[producer.Output] = true
+				remaining[target.Output]++
+				dependents[producer.Output] = append(dependents[producer.Output], target)
+			}
+		}
+	}
+
+	return remaining, dependents
+}
+
 func main() {
-	if len(os.Args) != 3 || os.Args[1] != "build" {
+	if (len(os.Args) != 3 && len(os.Args) != 5) || os.Args[1] != "build" {
 		fmt.Fprintln(os.Stderr, "wrong usage\nuse 'go run . build <target_name>'")
 		os.Exit(1)
 	}
-	if err := loadconfig(os.Args[2]); err != nil {
+
+	jobs := 1
+	targetName := os.Args[2]
+
+	if len(os.Args) == 5 {
+		var err error
+		jobs, err = strconv.Atoi(os.Args[3])
+		if os.Args[2] != "-j" || err != nil || jobs < 1 {
+			fmt.Fprintln(os.Stderr, "usage: go run . build [-j <jobs>] <target_name>")
+			os.Exit(1)
+		}
+		targetName = os.Args[4]
+	}
+
+	if err := loadconfig(targetName, jobs); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
