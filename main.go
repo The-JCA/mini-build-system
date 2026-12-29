@@ -159,14 +159,37 @@ func loadconfig(tgt_name string, jobs int) error {
 		}
 	}
 
-	for len(ready) > 0 {
-		target := ready[0]
-		ready = ready[1:]
+	completed := make(chan completedTarget)
+	running := 0
 
-		targetresult, err := buildTarget(ctx, client, bucket, target, fpmap[target.Output])
-		if err != nil {
-			return err
+	// If the scheduler returns early, wait for workers before releasing the lock.
+	defer func() {
+		for running > 0 {
+			<-completed
+			running--
 		}
+	}()
+
+	for len(ready) > 0 || running > 0 {
+		for len(ready) > 0 && running < jobs {
+			target := ready[0]
+			ready = ready[1:]
+			record := fpmap[target.Output]
+
+			running++
+			go func(target Target, record BuildRecord) {
+				result, err := buildTarget(ctx, client, bucket, target, record)
+				completed <- completedTarget{target: target, result: result, err: err}
+			}(target, record)
+		}
+
+		finished := <-completed
+		running--
+		if finished.err != nil {
+			return finished.err
+		}
+
+		target, targetresult := finished.target, finished.result
 
 		if targetresult.Outcome != "skipped" {
 			fpmap[target.Output] = targetresult.Record

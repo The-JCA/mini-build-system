@@ -11,6 +11,8 @@ go run . build app
 ./build/app
 ```
 
+For a parallel build, run go run . build -j 4 app. The -j flag sets the maximum number of concurrent jobs and defaults to 1.
+
 The app prints `Parsed digit: 7`. Run the build again to see if unchanged targets skip.
 
 ## How it works
@@ -20,6 +22,20 @@ The app prints `Parsed digit: 7`. Run the build again to see if unchanged target
 - SHA-256 fingerprints are generated to track input files, commands, compiler executable’s checksum and target platform. Output checksums catch changed or incomplete output files.
 - Declare every project file that affects a target’s output, including headers, in `buildtool.json`.
 - Each target writes to a temporary path. The tool moves the finished output into place before saving its build record. After an interruption, the next build cleans up leftover temporary files and rebuilds what is required.
+
+## Benchmarks
+
+Median wall-clock time over three trials on WSL with 32 generated C files and one link target. The CLI was built before timing, and clean builds and S3 restores started in fresh workspaces.
+
+| Scenario | Median |
+| --- | ---: |
+| Clean build, `-j 1` | 13.10 s |
+| Clean build, `-j 2` | 6.45 s |
+| Clean build, `-j 4` | 3.25 s |
+| Unchanged rebuild, `-j 4` | 0.07 s |
+| S3 restore, `-j 4` | 4.79 s |
+
+The clean `-j 4` build was **4.03× as fast** as `-j 1`. Each S3 trial restored all 33 artifacts with zero GCC commands. On this workload, the restore took 1.54 s longer than compiling locally with four jobs.
 
 ## Optional S3 cache
 
