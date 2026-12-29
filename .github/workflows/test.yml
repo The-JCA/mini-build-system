@@ -1,0 +1,26 @@
+name: Go tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: env -u S3_BUCKET go test -count=1 ./...
+
+      - name: Run tests with the race detector
+        run: env -u S3_BUCKET go test -race -count=1 ./...
